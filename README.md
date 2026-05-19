@@ -1,0 +1,156 @@
+# Organizador OAC v2
+
+Aplicación de escritorio para **buscar, visualizar y organizar archivos PDF** dentro de una carpeta indexada. Construida con Tauri v2 (Rust) + React 19 + TypeScript.
+
+---
+
+## ¿Qué hace?
+
+1. **Indexa** recursivamente una carpeta del sistema de archivos y construye un mapa en memoria de todos los PDFs encontrados (clave: nombre de archivo en minúsculas → lista de rutas absolutas).
+2. **Busca** archivos por nombre con autocompletado estilo Google: el input muestra sugerencias mientras el usuario escribe, navegables con ↑↓ o Tab/Shift+Tab sin perder el foco del campo.
+3. **Renderiza** el PDF seleccionado página por página usando **PDFium** (la misma biblioteca que usa Chrome), con soporte de zoom, paginación y pan con arrastrar.
+4. **Mueve** el archivo a una subcarpeta `MT` o `NC` dentro de su directorio actual y actualiza el índice en memoria sin necesidad de re-indexar.
+5. **Abre en el explorador** la ubicación del archivo seleccionado.
+
+---
+
+## Arquitectura
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  React (frontend)             Tauri (bridge)   Rust (backend) │
+│                                                          │
+│  App.tsx                                                 │
+│  ├── Buscador (combobox)  ──invoke──▶  suggest_files     │
+│  ├── Botón Buscar         ──invoke──▶  search_file       │
+│  ├── Botón Mover (MT/NC)  ──invoke──▶  move_file         │
+│  └── PDFViewer.tsx                                       │
+│       ├── Carga info      ──invoke──▶  get_pdf_page_count│
+│       └── Renderiza       ──invoke──▶  render_pdf_page   │
+│                                          │               │
+│                                     pdf_renderer mod     │
+│                                     (PDFium → PNG → b64) │
+└─────────────────────────────────────────────────────────┘
+```
+
+Toda la comunicación entre frontend y backend usa `invoke()` de Tauri. El backend **no expone HTTP**; los comandos corren en el mismo proceso como funciones Rust normales.
+
+---
+
+## Estructura del proyecto
+
+```
+organizador-oac-v2/
+├── src/                        # Frontend React/TypeScript
+│   ├── App.tsx                 # Componente raíz: buscador + barra de acciones + layout
+│   └── components/
+│       ├── PDFViewer.tsx       # Visor de PDF (paginación, zoom, caché de páginas)
+│       └── ui/                 # Componentes shadcn/ui (Button, Input, Badge, etc.)
+│
+└── src-tauri/                  # Backend Rust
+    ├── src/
+    │   ├── lib.rs              # Toda la lógica: índice, búsqueda, render, mover
+    │   └── main.rs             # Entry point (solo llama a lib::run())
+    ├── capabilities/
+    │   └── default.json        # Permisos Tauri: core, opener, dialog
+    └── tauri.conf.json         # Configuración de la app (nombre, ventana, bundler)
+```
+
+---
+
+## Backend: comandos Tauri (`lib.rs`)
+
+### Estado compartido
+
+```rust
+struct FileIndex {
+    entries: HashMap<String, Vec<String>>,  // "1248871.pdf" → ["/ruta/a/archivo.pdf", ...]
+    root_dir: Option<String>,
+}
+```
+
+Vive en un `Mutex<FileIndex>` gestionado por Tauri. Persiste durante toda la sesión (se re-indexa solo cuando el usuario lo pide).
+
+### Comandos disponibles
+
+| Comando                                    | Descripción                                                                                               |
+| ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| `index_directory(path)`                    | Recorre el árbol con `walkdir`, indexa todos los `.pdf` en el `HashMap`.                                  |
+| `get_indexed_dir()`                        | Devuelve la ruta raíz indexada (para restaurarla al iniciar).                                             |
+| `search_file(filename)`                    | Búsqueda exacta por nombre (normaliza a minúsculas, agrega `.pdf` si falta).                              |
+| `suggest_files(prefix)`                    | Retorna hasta 20 rutas cuyo nombre empieza con el prefijo dado (ordenadas).                               |
+| `move_file(source, folder_type)`           | Mueve el archivo a `<padre>/MT/` o `<padre>/NC/`, actualiza el índice. Rechaza si ya está en esa carpeta. |
+| `get_pdf_page_count(path)`                 | Abre el PDF con PDFium y devuelve el número de páginas.                                                   |
+| `render_pdf_page(path, page_index, scale)` | Renderiza una página a PNG y la devuelve como string Base64.                                              |
+
+### Módulo `pdf_renderer`
+
+Encapsula toda la integración con PDFium:
+
+- Carga `pdfium.dll` buscándola junto al ejecutable (o 1–2 niveles arriba). Si no la encuentra, intenta cargarla desde el sistema.
+- Convierte puntos PDF → píxeles a 96 DPI y aplica el factor `scale`.
+- Devuelve PNG en Base64 para que el frontend lo muestre como `<img src="data:image/png;base64,...">`.
+
+> **Requisito de tiempo de ejecución:** `pdfium.dll` (Windows) debe estar junto al ejecutable. Descárgala de [github.com/bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases).
+
+---
+
+## Frontend: componentes React
+
+### `App.tsx`
+
+Contiene todo el estado de la aplicación y la UI principal:
+
+- **Buscador con autocompletado**: campo `role="combobox"` con debounce de 350 ms. Las sugerencias son un `role="listbox"` absolutamente posicionado. La navegación por teclado (↑↓, Tab, Enter, Escape) se gestiona en el `onKeyDown` del input — el foco **nunca sale del campo**. El valor visible del input se deriva de `highlightedIndex` + `deferredSuggestions` sin estado adicional.
+- **`suppressNextSuggestionsRef`**: ref booleano que evita que el debounce re-muestre el dropdown después de seleccionar una sugerencia o ejecutar una búsqueda.
+- **Barra de acciones**: botones MT/NC para mover el archivo, nombre del archivo actual y botón "Mostrar en carpeta" (`revealItemInDir` del plugin `opener`).
+- **Panel de resultados**: aparece solo cuando hay múltiples coincidencias; permite seleccionar cuál visualizar.
+
+### `PDFViewer.tsx`
+
+Visor autocontenido que recibe `filePath` como prop:
+
+- **Caché de páginas renderizadas**: `pageCacheRef` es un `Map<string, string>` con clave `"ruta:página:zoom"`. Si la combinación ya fue renderizada, devuelve la imagen del caché sin llamar a Rust.
+- **`useDeferredValue(zoom)`**: el renderizado de PDFium solo se dispara cuando el zoom deja de cambiar, no en cada paso intermedio.
+- **`renderVersionRef`**: contador que descarta respuestas de renders anteriores si el usuario navegó rápido.
+- Soporta zoom con Ctrl+scroll o botones, y pan arrastrando.
+
+---
+
+## Patrones de performance aplicados
+
+| Patrón                            | Dónde                                                          | Por qué                                                                         |
+| --------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `useDeferredValue`                | `PDFViewer` (zoom), `App` (sugerencias)                        | Diferir renders costosos mientras el usuario interactúa.                        |
+| `useRef` para valores transientes | `debounceRef`, `suppressNextSuggestionsRef`, `dragStart`, etc. | Evitar re-renders por valores que no afectan la UI directamente.                |
+| Caché con `Map`                   | `pageCacheRef` en `PDFViewer`                                  | No volver a invocar Rust si la página ya fue renderizada.                       |
+| Derivar estado en render          | `visibleInputValue` en `App`                                   | Evitar estado duplicado: el valor visible del input se calcula, no se almacena. |
+
+---
+
+## Requisitos de desarrollo
+
+- [Node.js](https://nodejs.org) ≥ 18 + [pnpm](https://pnpm.io)
+- [Rust](https://rustup.rs) (stable)
+- [Tauri CLI v2](https://tauri.app/start/prerequisites/)
+- `pdfium.dll` en `src-tauri/` (para desarrollo) o junto al ejecutable (para producción)
+
+## Comandos
+
+```bash
+# Instalar dependencias
+pnpm install
+
+# Desarrollo (abre la ventana de la app con hot-reload del frontend)
+pnpm tauri dev
+
+# Build de producción
+pnpm tauri build
+```
+
+## IDE recomendado
+
+[VS Code](https://code.visualstudio.com/) con las extensiones:
+
+- [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode)
+- [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
