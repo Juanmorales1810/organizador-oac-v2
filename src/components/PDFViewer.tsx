@@ -204,14 +204,14 @@ export default function PDFViewer({
                     >
                         <HugeiconsIcon icon={MinusSignIcon} />
                     </Button>
-                    <button
+                    <Button
                         className="text-sm text-muted-foreground w-14 text-center hover:text-foreground transition-colors"
                         onClick={zoomReset}
                         disabled={!pdfInfo}
                         title="Restablecer zoom"
                     >
                         {Math.round(zoom * 100)}%
-                    </button>
+                    </Button>
                     <Button
                         variant="outline"
                         size="sm"
