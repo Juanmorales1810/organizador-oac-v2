@@ -247,7 +247,7 @@ export default function App() {
             : query;
 
     return (
-        <div className="dark flex flex-col h-screen bg-background text-foreground">
+        <div className="flex flex-col h-screen bg-background text-foreground">
             <Toaster richColors position="top-right" />
 
             {/* ── Top bar ── */}
