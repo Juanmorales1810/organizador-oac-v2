@@ -23,13 +23,25 @@ interface PdfInfo {
 }
 
 interface PDFViewerProps {
-    filePath: string | null;
+    filePath: string;
+    /** Sin definir = no hay PDF en esa dirección */
+    onPrev?: () => void;
+    onNext?: () => void;
+    /** Ej: "PDF 3 de 12" */
+    position?: string;
     onLoad?: (pageCount: number) => void;
     onError?: (msg: string) => void;
 }
 
+const navButtonClass =
+    "absolute top-1/2 z-10 flex size-12 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/25 shadow-lg outline-none transition hover:bg-black/80 focus-visible:ring-3 focus-visible:ring-white disabled:pointer-events-none disabled:opacity-25";
+
+// Se monta uno por archivo (`key` en App): cada PDF arranca con estado limpio
 export default function PDFViewer({
     filePath,
+    onPrev,
+    onNext,
+    position,
     onLoad,
     onError,
 }: PDFViewerProps) {
@@ -47,39 +59,34 @@ export default function PDFViewer({
     // evitando un re-render del PDF en cada paso intermedio
     const deferredZoom = useDeferredValue(zoom);
     const [pageImage, setPageImage] = useState<string | null>(null);
-    const [loading, setLoading] = useState(false);
+    const [loading, setLoading] = useState(true);
 
     // Load PDF info (page count) whenever the selected file changes
     useEffect(() => {
-        if (!filePath) {
-            setPdfInfo(null);
-            setTotalPages(0);
-            setCurrentPage(1);
-            setPageImage(null);
-            return;
-        }
-
-        renderVersionRef.current += 1;
-        setPageImage(null);
-        setLoading(true);
-        pageCacheRef.current.clear();
+        let cancelled = false;
 
         invoke<PdfInfo>("get_pdf_page_count", { path: filePath })
             .then((info) => {
+                if (cancelled) return;
                 setPdfInfo(info);
                 setTotalPages(info.page_count);
-                setCurrentPage(1);
-                setZoom(1);
                 onLoad?.(info.page_count);
             })
-            .catch((err) => onError?.(String(err)))
-            .finally(() => setLoading(false));
+            .catch((err) => {
+                if (cancelled) return;
+                setLoading(false);
+                onError?.(String(err));
+            });
+        return () => {
+            cancelled = true;
+            renderVersionRef.current += 1; // descarta renders en curso
+        };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [filePath]);
 
     // Re-render whenever the file, page or zoom changes
     const renderPage = useCallback(() => {
-        if (!filePath || !pdfInfo) return;
+        if (!pdfInfo) return;
 
         const cacheKey = `${filePath}:${currentPage - 1}:${deferredZoom}`;
         const cached = pageCacheRef.current.get(cacheKey);
@@ -233,44 +240,74 @@ export default function PDFViewer({
                         Renderizando…
                     </span>
                 )}
+
+                {position && (
+                    <span className="ml-auto text-sm text-muted-foreground tabular-nums">
+                        {position}
+                    </span>
+                )}
             </div>
 
             {/* ── Image area ── */}
-            <div
-                ref={containerRef}
-                className="flex-1 overflow-auto rounded-md bg-neutral-900 cursor-grab active:cursor-grabbing select-none"
-                onWheel={handleWheel}
-                onMouseDown={handleMouseDown}
-                onMouseMove={handleMouseMove}
-                onMouseUp={stopDrag}
-                onMouseLeave={stopDrag}
-            >
-                {!loading && !pdfInfo && (
-                    <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
-                        Busca un archivo para visualizarlo
-                    </div>
-                )}
+            <div className="relative flex-1 min-h-0">
+                <button
+                    type="button"
+                    className={`${navButtonClass} left-8`}
+                    title="PDF anterior (←)"
+                    aria-label="PDF anterior"
+                    aria-keyshortcuts="ArrowLeft"
+                    onClick={onPrev}
+                    disabled={!onPrev}
+                >
+                    <HugeiconsIcon icon={ArrowLeft01Icon} size={28} />
+                </button>
+                <button
+                    type="button"
+                    className={`${navButtonClass} right-8`}
+                    title="PDF siguiente (→)"
+                    aria-label="PDF siguiente"
+                    aria-keyshortcuts="ArrowRight"
+                    onClick={onNext}
+                    disabled={!onNext}
+                >
+                    <HugeiconsIcon icon={ArrowRight01Icon} size={28} />
+                </button>
+                <div
+                    ref={containerRef}
+                    className="h-full overflow-auto rounded-md bg-neutral-900 cursor-grab active:cursor-grabbing select-none"
+                    onWheel={handleWheel}
+                    onMouseDown={handleMouseDown}
+                    onMouseMove={handleMouseMove}
+                    onMouseUp={stopDrag}
+                    onMouseLeave={stopDrag}
+                >
+                    {!loading && !pdfInfo && (
+                        <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
+                            No se pudo mostrar el PDF
+                        </div>
+                    )}
 
-                {loading && !pageImage && (
-                    <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
-                        Cargando PDF…
-                    </div>
-                )}
+                    {loading && !pageImage && (
+                        <div className="flex items-center justify-center h-full text-muted-foreground text-sm">
+                            Cargando PDF…
+                        </div>
+                    )}
 
-                {pageImage && (
-                    <div className="flex justify-center p-4">
-                        <img
-                            src={`data:image/png;base64,${pageImage}`}
-                            alt={`Página ${currentPage}`}
-                            className="shadow-lg max-w-none"
-                            draggable={false}
-                            style={{
-                                opacity: loading ? 0.6 : 1,
-                                transition: "opacity 0.15s",
-                            }}
-                        />
-                    </div>
-                )}
+                    {pageImage && (
+                        <div className="flex justify-center p-4">
+                            <img
+                                src={`data:image/png;base64,${pageImage}`}
+                                alt={`Página ${currentPage}`}
+                                className="shadow-lg max-w-none"
+                                draggable={false}
+                                style={{
+                                    opacity: loading ? 0.6 : 1,
+                                    transition: "opacity 0.15s",
+                                }}
+                            />
+                        </div>
+                    )}
+                </div>
             </div>
         </div>
     );

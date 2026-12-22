@@ -16,7 +16,7 @@ pnpm tauri build    # production build (installer/binary)
 pnpm preview        # preview built frontend
 ```
 
-There is no lint script and no test suite (frontend or Rust) in this repo currently.
+There is no lint script. The only tests are the Rust index/search ones: `cd src-tauri && cargo test --lib`.
 
 Rust backend alone can be typechecked/built from `src-tauri/`:
 ```bash
@@ -43,8 +43,8 @@ App.tsx
 
 All commands and state live in this one file:
 
-- `FileIndex` (`HashMap<lowercase filename, Vec<absolute path>>` + `root_dir`) is held in a Tauri-managed `Mutex`, built once by `index_directory` and updated in place by `move_file` — it is not rebuilt on every search.
-- Tauri commands exposed to the frontend: `index_directory`, `get_indexed_dir`, `search_file`, `suggest_files`, `move_file`, `get_pdf_page_count`, `render_pdf_page`.
+- `FileIndex` (`HashMap<lowercase filename, Vec<absolute path>>` + `root_dir`) is held in a Tauri-managed `Mutex`. It covers every file type, is rebuilt by `index_directory` (at startup, manually and on the interval chosen in the UI) and updated in place by `move_file`. The folder and interval are persisted by the frontend in `localStorage`.
+- Tauri commands exposed to the frontend: `index_directory`, `search_file`, `suggest_files`, `list_siblings`, `move_file`, `get_pdf_page_count`, `render_pdf_page`.
 - `move_file` moves a PDF into a `MT/` or `NC/` subfolder of its current directory and rejects the move if the file is already there.
 - `mod pdf_renderer` encapsulates all PDFium interop: locating `pdfium.dll` relative to the executable, converting PDF points to pixels at 96 DPI × `scale`, and returning base64 PNG.
 

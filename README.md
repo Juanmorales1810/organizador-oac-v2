@@ -6,7 +6,7 @@ Aplicación de escritorio para **buscar, visualizar y organizar archivos PDF** d
 
 ## ¿Qué hace?
 
-1. **Indexa** recursivamente una carpeta del sistema de archivos y construye un mapa en memoria de todos los PDFs encontrados (clave: nombre de archivo en minúsculas → lista de rutas absolutas).
+1. **Indexa** recursivamente una carpeta del sistema de archivos y construye un mapa en memoria de todos los archivos encontrados (clave: nombre de archivo en minúsculas → lista de rutas absolutas).
 2. **Busca** archivos por nombre con autocompletado estilo Google: el input muestra sugerencias mientras el usuario escribe, navegables con ↑↓ o Tab/Shift+Tab sin perder el foco del campo.
 3. **Renderiza** el PDF seleccionado página por página usando **PDFium** (la misma biblioteca que usa Chrome), con soporte de zoom, paginación y pan con arrastrar.
 4. **Mueve** el archivo a una subcarpeta `MT` o `NC` dentro de su directorio actual y actualiza el índice en memoria sin necesidad de re-indexar.
@@ -69,17 +69,17 @@ struct FileIndex {
 }
 ```
 
-Vive en un `Mutex<FileIndex>` gestionado por Tauri. Persiste durante toda la sesión (se re-indexa solo cuando el usuario lo pide).
+Vive en un `Mutex<FileIndex>` gestionado por Tauri. Persiste durante toda la sesión (se re-indexa al iniciar, a pedido y cada tantos minutos según el intervalo elegido; carpeta e intervalo se guardan en `localStorage`).
 
 ### Comandos disponibles
 
 | Comando                                    | Descripción                                                                                               |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `index_directory(path)`                    | Recorre el árbol con `walkdir`, indexa todos los `.pdf` en el `HashMap`.                                  |
-| `get_indexed_dir()`                        | Devuelve la ruta raíz indexada (para restaurarla al iniciar).                                             |
-| `search_file(filename)`                    | Búsqueda exacta por nombre (normaliza a minúsculas, agrega `.pdf` si falta).                              |
-| `suggest_files(prefix)`                    | Retorna hasta 20 rutas cuyo nombre empieza con el prefijo dado (ordenadas).                               |
-| `move_file(source, folder_type)`           | Mueve el archivo a `<padre>/MT/` o `<padre>/NC/`, actualiza el índice. Rechaza si ya está en esa carpeta. |
+| `index_directory(path)`                    | Recorre el árbol con `walkdir`, indexa todos los archivos en el `HashMap`.                                  |
+| `search_file(filename)`                    | Exacta por nombre (agrega `.pdf` si falta); si no hay, parcial: todos los términos, en cualquier orden (máx. 500).                              |
+| `suggest_files(prefix)`                    | Retorna hasta 20 rutas que contienen todos los términos; primero las que empiezan con el texto.                               |
+| `list_siblings(path)`                      | PDFs de la misma carpeta, ordenados por nombre (para recorrerlos con ← →).                                |
+| `move_file(source, folder_type)`           | Mueve el archivo a `<padre>/MT/` o `<padre>/NC/`, actualiza el índice. Rechaza si ya está en esa carpeta o si el destino ya existe. |
 | `get_pdf_page_count(path)`                 | Abre el PDF con PDFium y devuelve el número de páginas.                                                   |
 | `render_pdf_page(path, page_index, scale)` | Renderiza una página a PNG y la devuelve como string Base64.                                              |
 
@@ -101,6 +101,7 @@ Encapsula toda la integración con PDFium:
 
 Contiene todo el estado de la aplicación y la UI principal:
 
+- **Atajos**: `M` / `N` mueven a MT / NC, `←` / `→` cambian de PDF (resultados o carpeta actual), `Ctrl+F` enfoca el buscador. No actúan mientras se escribe.
 - **Buscador con autocompletado**: campo `role="combobox"` con debounce de 350 ms. Las sugerencias son un `role="listbox"` absolutamente posicionado. La navegación por teclado (↑↓, Tab, Enter, Escape) se gestiona en el `onKeyDown` del input — el foco **nunca sale del campo**. El valor visible del input se deriva de `highlightedIndex` + `deferredSuggestions` sin estado adicional.
 - **`suppressNextSuggestionsRef`**: ref booleano que evita que el debounce re-muestre el dropdown después de seleccionar una sugerencia o ejecutar una búsqueda.
 - **Barra de acciones**: botones MT/NC para mover el archivo, nombre del archivo actual y botón "Mostrar en carpeta" (`revealItemInDir` del plugin `opener`).

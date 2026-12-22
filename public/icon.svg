@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d3d7c"/>
+      <stop offset="1" stop-color="#0b1d44"/>
+    </linearGradient>
+    <linearGradient id="front" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8fb4e6"/>
+      <stop offset="1" stop-color="#5f8bc8"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)"/>
+  <!-- carpeta: fondo -->
+  <path d="M92 176a28 28 0 0 1 28-28h84a28 28 0 0 1 21 9l25 27h142a28 28 0 0 1 28 28v160H92z" fill="#41689f"/>
+  <!-- hoja -->
+  <path d="M164 118a20 20 0 0 1 20-20h108l60 60v174H164z" fill="#fff"/>
+  <path d="M292 98l60 60h-42a18 18 0 0 1-18-18z" fill="#c3d5ee"/>
+  <path d="M200 176h68M200 214h116" stroke="#f59e0b" stroke-width="20" stroke-linecap="round"/>
+  <!-- carpeta: frente -->
+  <path d="M92 256h328v128a32 32 0 0 1-32 32H124a32 32 0 0 1-32-32z" fill="url(#front)"/>
+  <path d="M204 336l36 36 68-70" fill="none" stroke="#fff" stroke-width="32" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
