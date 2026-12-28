@@ -1,0 +1,59 @@
+# Publica una versión: al subir un tag vX.Y.Z compila, firma y crea la release.
+# Las apps instaladas leen latest.json de la última release para actualizarse.
+name: Publicar versión
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verificar versión y clave pública
+        shell: bash
+        run: |
+          node -e '
+            const conf = require("./src-tauri/tauri.conf.json");
+            const tag = process.env.GITHUB_REF_NAME;
+            if (tag !== `v${conf.version}`)
+              throw new Error(`El tag ${tag} no coincide con la versión ${conf.version}`);
+            if (!conf.plugins.updater.pubkey)
+              throw new Error("Falta la clave pública en plugins.updater.pubkey");
+          '
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11.24.0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Organizador OAC ${{ github.ref_name }}
+          generateReleaseNotes: true
+          updaterJsonPreferNsis: true
+          args: --bundles nsis --config src-tauri/tauri.release.json

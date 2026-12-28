@@ -14,6 +14,7 @@ import EmptyState, { Kbd } from "@/components/EmptyState";
 import RenameField from "@/components/RenameField";
 import SettingsDialog, { type Settings } from "@/components/SettingsDialog";
 import { nextRun } from "@/lib/schedule";
+import UpdateBanner from "@/components/UpdateBanner";
 import WindowControls from "@/components/WindowControls";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
@@ -741,6 +742,8 @@ export default function App() {
 
                 <WindowControls />
             </header>
+
+            <UpdateBanner />
 
             {/* ── Action bar ── */}
             <div className="flex items-center gap-3 px-4 py-2 border-b border-border shrink-0">

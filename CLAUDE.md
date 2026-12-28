@@ -62,5 +62,6 @@ All commands and state live in this one file:
 
 ### Tauri config
 
-- `capabilities/default.json` grants `core`, `opener`, `dialog` permissions only.
+- `capabilities/default.json` grants `core`, `opener`, `dialog`, `updater` permissions only.
+- Releases: pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which signs and publishes the NSIS installer plus `latest.json`. The tag must match the version in `tauri.conf.json` (also bump `package.json` and `Cargo.toml`). `tauri.release.json` enables the signed updater artifacts only there, so local builds need no key. The `@tauri-apps/plugin-updater` and `tauri-plugin-updater` minor versions must match.
 - Dev server is fixed to port 1420 (Tauri expects this exact port).

@@ -155,3 +155,12 @@ pnpm tauri build
 
 - [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode)
 - [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+
+## Publicar una versión
+
+1. Subir el número de versión en `package.json`, `src-tauri/Cargo.toml` y `src-tauri/tauri.conf.json`.
+2. Hacer commit, crear el tag `vX.Y.Z` con ese mismo número y subirlo.
+
+GitHub Actions compila, firma y publica la release. Las apps instaladas (desde la 0.3.0) avisan y se actualizan solas.
+
+Requiere los secretos `TAURI_SIGNING_PRIVATE_KEY` y `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. **Sin la clave privada original, las apps instaladas no aceptan más actualizaciones**: guardar una copia fuera del repo.
