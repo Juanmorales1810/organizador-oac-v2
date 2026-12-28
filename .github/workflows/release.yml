@@ -54,6 +54,10 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Organizador OAC ${{ github.ref_name }}
+          releaseBody: |
+            Aplicación de Windows para buscar, visualizar y organizar archivos PDF.
+
+            [Instalar, desinstalar y privacidad](https://github.com/Juanmorales1810/organizador-oac-v2#descargar-instalar-y-desinstalar) · [Code signing policy](https://github.com/Juanmorales1810/organizador-oac-v2#code-signing-policy)
           generateReleaseNotes: true
           updaterJsonPreferNsis: true
           args: --bundles nsis,msi --config src-tauri/tauri.release.json
