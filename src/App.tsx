@@ -1,6 +1,6 @@
-import { useEffect, useDeferredValue, useRef, useState } from "react";
+import { useCallback, useEffect, useDeferredValue, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
@@ -10,31 +10,77 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import PDFViewer from "@/components/PDFViewer";
+import EmptyState, { Kbd } from "@/components/EmptyState";
+import RenameField from "@/components/RenameField";
+import SettingsDialog, { type Settings } from "@/components/SettingsDialog";
+import { nextRun } from "@/lib/schedule";
+import UpdateBanner from "@/components/UpdateBanner";
+import WindowControls from "@/components/WindowControls";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
     ArrowReloadHorizontalIcon,
     CogIcon,
     File01Icon,
+    FileSearchIcon,
     Folder02Icon,
     FolderAddIcon,
     FolderOpenIcon,
+    FolderSearchIcon,
+    PencilEdit02Icon,
     Loading03Icon,
     Search01Icon,
 } from "@hugeicons/core-free-icons";
 
 interface IndexStats {
     total_files: number;
-    root_dir: string;
+    failed: string[];
+}
+
+const FOLDERS_KEY = "carpetas-indexadas";
+const INTERVAL_KEY = "intervalo-minutos";
+const DAILY_KEY = "horario-diario";
+
+function loadSettings(): Settings {
+    const saved = localStorage.getItem(FOLDERS_KEY);
+    // Hasta la 0.2.0 se guardaba una sola carpeta
+    const single = localStorage.getItem("carpeta-indexada");
+    return {
+        folders: saved ? JSON.parse(saved) : single ? [single] : [],
+        intervalMinutes: Number(localStorage.getItem(INTERVAL_KEY) ?? 5),
+        dailyTime: localStorage.getItem(DAILY_KEY) ?? "",
+    };
 }
 
 export default function App() {
+    const [settings, setSettings] = useState(loadSettings);
+    const { folders, intervalMinutes, dailyTime } = settings;
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [failedFolders, setFailedFolders] = useState<string[]>([]);
+    const [indexStatus, setIndexStatus] = useState("");
+    // Archivos recorridos por el indexado en curso
+    const [indexProgress, setIndexProgress] = useState(0);
+    const indexingRef = useRef(false);
+    const indexRunRef = useRef(0);
     const [indexStats, setIndexStats] = useState<IndexStats | null>(null);
     const [indexing, setIndexing] = useState(false);
     const [query, setQuery] = useState("");
     const [results, setResults] = useState<string[]>([]);
-    const [selectedFile, setSelectedFile] = useState<string | null>(null);
+    const [selectedFile, setSelectedPath] = useState<string | null>(null);
+    // Identifica cada apertura del visor. Mover o renombrar solo cambia la ruta
+    // (setSelectedPath), así el visor no se recarga
+    const [viewId, setViewId] = useState(0);
+    const setSelectedFile = (path: string | null) => {
+        setSelectedPath(path);
+        setViewId((id) => id + 1);
+    };
+    // Archivo elegido sin lista de resultados: ← → recorren su carpeta
+    const [navAnchor, setNavAnchor] = useState<string | null>(null);
+    const [siblings, setSiblings] = useState<string[]>([]);
+    const searchInputRef = useRef<HTMLInputElement>(null);
     const [searching, setSearching] = useState(false);
     const [moving, setMoving] = useState(false);
+    // Archivo cuyo nombre se está editando; al cambiar de archivo se descarta
+    const [renamingFile, setRenamingFile] = useState<string | null>(null);
     const [suggestions, setSuggestions] = useState<string[]>([]);
     const [showSuggestions, setShowSuggestions] = useState(false);
     const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -48,11 +94,15 @@ export default function App() {
     // rerender-use-deferred-value: defer rendering the suggestion list to keep input responsive
     const deferredSuggestions = useDeferredValue(suggestions);
 
+    // Se puede buscar mientras indexa: el backend publica resultados parciales.
+    // Solo depende de que haya carpetas: una actualización automática no debe reabrir las sugerencias
+    const canSearch = folders.length > 0;
+
     // Debounce: search as the user types and populate the suggestion dropdown
     useEffect(() => {
         const q = query.trim();
         if (debounceRef.current) clearTimeout(debounceRef.current);
-        if (!q || !indexStats) {
+        if (!q || !canSearch) {
             setSuggestions([]);
             setShowSuggestions(false);
             return;
@@ -78,7 +128,7 @@ export default function App() {
         return () => {
             if (debounceRef.current) clearTimeout(debounceRef.current);
         };
-    }, [query, indexStats]);
+    }, [query, canSearch]);
 
     // Hide suggestions when clicking outside the search wrapper
     useEffect(() => {
@@ -90,8 +140,10 @@ export default function App() {
                 setShowSuggestions(false);
             }
         };
-        document.addEventListener("mousedown", handler);
-        return () => document.removeEventListener("mousedown", handler);
+        // Captura: la zona de arrastre de Tauri corta la propagación del mousedown
+        document.addEventListener("mousedown", handler, true);
+        return () =>
+            document.removeEventListener("mousedown", handler, true);
     }, []);
 
     // Scroll the highlighted suggestion into view
@@ -104,55 +156,128 @@ export default function App() {
         }
     }, [highlightedIndex]);
 
-    // Restore last indexed dir on startup
+    // silent: actualización automática, sin avisos ni bloquear la interfaz
+    const indexFolders = useCallback(
+        async (paths: string[], silent = false) => {
+            if (silent && indexingRef.current) return null;
+            const run = ++indexRunRef.current;
+            indexingRef.current = true;
+            if (!silent) {
+                setIndexing(true);
+                setIndexProgress(0);
+            }
+            try {
+                const stats = await invoke<IndexStats>("index_directories", {
+                    paths,
+                });
+                if (run !== indexRunRef.current) return null;
+                const { failed, total_files } = stats;
+                // Sin carpetas, o ninguna se pudo leer: no hay dónde buscar
+                const usable = total_files > 0 || failed.length < paths.length;
+                setIndexStats(usable ? stats : null);
+                setFailedFolders(failed);
+                setIndexStatus(
+                    failed.length
+                        ? `Sin acceso a ${failed.length} de ${paths.length}`
+                        : `Actualizado ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
+                );
+                if (failed.length && !silent)
+                    toast.warning(`No se pudo leer: ${failed.join(", ")}`);
+                return usable ? stats : null;
+            } catch (err) {
+                if (run !== indexRunRef.current) return null;
+                setIndexStatus("No se pudo actualizar");
+                if (!silent) toast.error(`Error al indexar: ${String(err)}`);
+                return null;
+            } finally {
+                if (run === indexRunRef.current) {
+                    indexingRef.current = false;
+                    setIndexing(false);
+                }
+            }
+        },
+        [],
+    );
+
     useEffect(() => {
-        invoke<string | null>("get_indexed_dir").then((dir) => {
-            if (dir) setIndexStats({ total_files: 0, root_dir: dir });
-        });
+        const unlisten = listen<number>("index-progress", (e) =>
+            setIndexProgress(e.payload),
+        );
+        return () => void unlisten.then((stop) => stop());
     }, []);
 
-    const handleConfigure = async () => {
-        const folder = await open({
-            directory: true,
-            multiple: false,
-            title: "Seleccionar carpeta de búsqueda",
-        });
-        if (!folder) return;
-        setIndexing(true);
-        setIndexStats(null);
-        setResults([]);
-        setSelectedFile(null);
-        try {
-            const stats = await invoke<IndexStats>("index_directory", {
-                path: folder,
-            });
-            setIndexStats(stats);
+    // Al iniciar, volver a indexar las carpetas guardadas
+    useEffect(() => {
+        const saved = loadSettings().folders;
+        if (saved.length) void indexFolders(saved);
+    }, [indexFolders]);
+
+    // Actualización automática del índice
+    useEffect(() => {
+        if (!folders.length || !intervalMinutes) return;
+        const id = setInterval(
+            () => void indexFolders(folders, true),
+            intervalMinutes * 60_000,
+        );
+        return () => clearInterval(id);
+    }, [folders, intervalMinutes, indexFolders]);
+
+    // Horario diario. Se compara contra el reloj en vez de usar un solo
+    // setTimeout: si la PC estaba suspendida a esa hora, indexa al despertar
+    useEffect(() => {
+        if (!folders.length || !dailyTime) return;
+        let next = nextRun(dailyTime, new Date());
+        const id = setInterval(() => {
+            const now = new Date();
+            if (now < next) return;
+            next = nextRun(dailyTime, now);
+            void indexFolders(folders, true);
+        }, 30_000);
+        return () => clearInterval(id);
+    }, [folders, dailyTime, indexFolders]);
+
+    const handleReindex = async (paths = folders) => {
+        const stats = await indexFolders(paths);
+        if (stats)
             toast.success(
-                `Indexación completa: ${stats.total_files.toLocaleString()} PDFs encontrados`,
+                `Índice actualizado: ${stats.total_files.toLocaleString()} archivos`,
             );
-        } catch (err) {
-            toast.error(`Error al indexar: ${String(err)}`);
-        } finally {
-            setIndexing(false);
-        }
     };
 
-    const handleReindex = async () => {
-        if (!indexStats?.root_dir) return;
-        setIndexing(true);
-        try {
-            const stats = await invoke<IndexStats>("index_directory", {
-                path: indexStats.root_dir,
-            });
-            setIndexStats(stats);
-            toast.success(
-                `Re-indexado: ${stats.total_files.toLocaleString()} PDFs`,
-            );
-        } catch (err) {
-            toast.error(`Error al re-indexar: ${String(err)}`);
-        } finally {
-            setIndexing(false);
+    const handleSaveSettings = (next: Settings) => {
+        localStorage.setItem(FOLDERS_KEY, JSON.stringify(next.folders));
+        localStorage.setItem(INTERVAL_KEY, String(next.intervalMinutes));
+        localStorage.setItem(DAILY_KEY, next.dailyTime);
+        setSettings(next);
+        setSettingsOpen(false);
+        if (next.folders.join("|") === folders.join("|")) return;
+        // Agregar carpetas no interrumpe lo que se está viendo; quitarlas sí
+        if (folders.some((f) => !next.folders.includes(f))) {
+            setResults([]);
+            setSelectedFile(null);
+            setNavAnchor(null);
         }
+        void handleReindex(next.folders);
+    };
+
+    useEffect(() => {
+        setSiblings([]);
+        if (!navAnchor) return;
+        let cancelled = false;
+        invoke<string[]>("list_siblings", { path: navAnchor })
+            .then((found) => !cancelled && setSiblings(found))
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [navAnchor]);
+
+    const selectSingle = (path: string) => {
+        setResults([]);
+        setSelectedFile(path);
+        setNavAnchor(path);
+        // Soltar el buscador para que M, N y las flechas actúen sobre el PDF
+        searchInputRef.current?.blur();
     };
 
     const handleSuggestionClick = (path: string) => {
@@ -162,8 +287,7 @@ export default function App() {
             "",
         );
         setQuery(filename);
-        setSelectedFile(path);
-        setResults([path]);
+        selectSingle(path);
         setSuggestions([]);
         setShowSuggestions(false);
     };
@@ -174,24 +298,30 @@ export default function App() {
         setShowSuggestions(false);
         const q = query.trim();
         if (!q) {
-            toast.warning("Ingresa un número de archivo");
+            toast.warning("Ingresa un nombre o número de archivo");
             return;
         }
-        if (!indexStats) {
+        if (!canSearch) {
             toast.warning("Configura una carpeta primero");
             return;
         }
         setSearching(true);
         setResults([]);
         setSelectedFile(null);
+        setNavAnchor(null);
+        searchInputRef.current?.blur();
         try {
             const found = await invoke<string[]>("search_file", {
                 filename: q,
             });
             if (found.length === 0) {
-                toast.info(`No se encontró "${q}.pdf"`);
+                toast.info(
+                    indexing
+                        ? `"${q}" todavía no aparece: la indexación sigue en curso`
+                        : `No se encontró "${q}"`,
+                );
             } else if (found.length === 1) {
-                setSelectedFile(found[0]);
+                selectSingle(found[0]);
             } else {
                 setResults(found);
                 toast.info(
@@ -205,26 +335,28 @@ export default function App() {
         }
     };
 
-    const handleMove = async (folderType: "MT" | "NC") => {
-        if (!selectedFile) return;
+    // Mantener el lugar en la lista (→ sigue con el próximo PDF) y la vista abierta
+    const relocateFile = (source: string, dest: string) => {
+        const relocate = (list: string[]) =>
+            list.map((p) => (p === source ? dest : p));
+        setResults(relocate);
+        setSiblings(relocate);
+        setSelectedPath((current) => (current === source ? dest : current));
+    };
+
+    const handleRename = async (newName: string) => {
+        if (!selectedFile || moving) return;
+        const source = selectedFile;
         setMoving(true);
         try {
-            const dest = await invoke<string>("move_file", {
-                source: selectedFile,
-                folderType,
+            const dest = await invoke<string>("rename_file", {
+                source,
+                newName,
             });
-            toast.success(`Archivo movido a ${folderType}`);
-            setSelectedFile(null);
-            setResults([]);
-            // Auto-search again so the user sees the updated location
-            if (query.trim()) {
-                const found = await invoke<string[]>("search_file", {
-                    filename: query.trim(),
-                });
-                setResults(found.length > 1 ? found : []);
-                if (found.length === 1) setSelectedFile(found[0]);
-            }
-            void dest;
+            setRenamingFile(null);
+            if (dest === source) return;
+            toast.success(`Renombrado a ${dest.split(/[\\/]/).pop()}`);
+            relocateFile(source, dest);
         } catch (err) {
             toast.error(String(err));
         } finally {
@@ -232,9 +364,67 @@ export default function App() {
         }
     };
 
-    const folderName = indexStats
-        ? (indexStats.root_dir.split(/[\\/]/).pop() ?? indexStats.root_dir)
-        : null;
+    const handleMove = async (folderType: "MT" | "NC") => {
+        if (!selectedFile || !isPdf || moving) return;
+        const source = selectedFile;
+        setMoving(true);
+        try {
+            const dest = await invoke<string>("move_file", {
+                source,
+                folderType,
+            });
+            toast.success(`Archivo movido a ${folderType}`);
+            relocateFile(source, dest);
+        } catch (err) {
+            toast.error(String(err));
+        } finally {
+            setMoving(false);
+        }
+    };
+
+    // || : la raíz de una unidad ("D:\\") termina en separador
+    const folderName =
+        folders.length > 1
+            ? `${folders.length} carpetas`
+            : folders[0]?.split(/[\\/]/).pop() || folders[0];
+    const isPdf = !!selectedFile && /\.pdf$/i.test(selectedFile);
+
+    // ← → recorren los resultados o, si hay uno solo, los PDFs de su carpeta
+    const navFiles = (results.length > 1 ? results : siblings).filter((p) =>
+        /\.pdf$/i.test(p),
+    );
+    const navIndex = selectedFile ? navFiles.indexOf(selectedFile) : -1;
+    const prevFile = navFiles[navIndex - 1];
+    const nextFile = navFiles[navIndex + 1];
+
+    // Atajos. Sin dependencias: siempre usa el estado del último render
+    useEffect(() => {
+        const handler = (e: KeyboardEvent) => {
+            if (document.querySelector("dialog[open]")) return;
+            const key = e.key.toLowerCase();
+            if (e.ctrlKey && !e.altKey && !e.shiftKey && key === "f") {
+                e.preventDefault();
+                searchInputRef.current?.focus();
+                searchInputRef.current?.select();
+                return;
+            }
+            if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+            // No interferir al escribir en el buscador o elegir el intervalo
+            if ((e.target as HTMLElement).closest("input, select, textarea, dialog"))
+                return;
+            if (key === "m") void handleMove("MT");
+            else if (key === "n") void handleMove("NC");
+            else if (key === "f2" && selectedFile)
+                setRenamingFile(selectedFile);
+            else if (key === "arrowleft" && prevFile) setSelectedFile(prevFile);
+            else if (key === "arrowright" && nextFile)
+                setSelectedFile(nextFile);
+            else return;
+            e.preventDefault();
+        };
+        document.addEventListener("keydown", handler);
+        return () => document.removeEventListener("keydown", handler);
+    });
 
     // Valor visible del input: muestra el label de la sugerencia activa sin
     // modificar `query` (la búsqueda real), igual que el autocompletado de Google
@@ -246,17 +436,96 @@ export default function App() {
               ).replace(/\.pdf$/i, "")
             : query;
 
+    const renderEmpty = () => {
+        if (!folders.length)
+            return (
+                <EmptyState
+                    icon={FolderSearchIcon}
+                    title="Elegí tus carpetas para empezar"
+                    description="Se indexan completas, con sus subcarpetas, y quedan guardadas para la próxima vez."
+                >
+                    <Button onClick={() => setSettingsOpen(true)}>
+                        <HugeiconsIcon icon={FolderOpenIcon} />
+                        Elegir carpetas
+                    </Button>
+                </EmptyState>
+            );
+        if (!indexStats && !indexing)
+            return (
+                <EmptyState
+                    icon={FolderSearchIcon}
+                    title="No se pudieron leer las carpetas"
+                    description={
+                        <span className="break-all">
+                            Revisá que estén disponibles: {folders.join(", ")}
+                        </span>
+                    }
+                >
+                    <Button onClick={() => handleReindex()}>
+                        <HugeiconsIcon icon={ArrowReloadHorizontalIcon} />
+                        Reintentar
+                    </Button>
+                </EmptyState>
+            );
+        return (
+            <EmptyState
+                icon={FileSearchIcon}
+                title={
+                    results.length > 1
+                        ? "Elegí un resultado de la lista"
+                        : "Buscá un archivo para visualizarlo"
+                }
+                description={
+                    results.length > 1
+                        ? "O presioná → para abrir el primer PDF."
+                        : indexStats
+                          ? `${indexStats.total_files.toLocaleString()} archivos listos en «${folderName}». Escribí parte del nombre o el número.`
+                          : "Ya podés buscar: los archivos van apareciendo mientras se indexan."
+                }
+            >
+                <ul className="flex flex-wrap justify-center gap-x-5 gap-y-2 text-xs text-foreground/65">
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>Ctrl</Kbd>
+                        <Kbd>F</Kbd> Buscar
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>←</Kbd>
+                        <Kbd>→</Kbd> Cambiar de PDF
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>M</Kbd> Mover a MT
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>N</Kbd> Mover a NC
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>F2</Kbd> Renombrar
+                    </li>
+                </ul>
+            </EmptyState>
+        );
+    };
+
     return (
         <div className="flex flex-col h-screen bg-background text-foreground">
-            <Toaster richColors position="top-right" />
+            {/* offset: que los avisos no tapen los botones de ventana */}
+            <Toaster richColors position="top-right" offset={{ top: 68 }} />
 
-            {/* ── Top bar ── */}
-            <div className="flex items-center gap-3 px-4 py-3 border-b border-border shrink-0">
+            {/* ── Top bar (también es la barra de título de la ventana) ── */}
+            <header
+                data-tauri-drag-region="deep"
+                className="flex items-center gap-3 h-14 pl-4 border-b border-border shrink-0 select-none"
+            >
+                <img
+                    src="/icon.svg"
+                    alt="Organizador OAC"
+                    draggable={false}
+                    className="size-8 shrink-0"
+                />
                 <Button
                     variant="outline"
                     size="sm"
-                    onClick={handleConfigure}
-                    disabled={indexing}
+                    onClick={() => setSettingsOpen(true)}
                     className="shrink-0"
                 >
                     <HugeiconsIcon icon={CogIcon} />
@@ -264,17 +533,19 @@ export default function App() {
                 </Button>
 
                 <form
-                    className="flex items-center gap-2 flex-1 min-w-0"
+                    className="flex items-center gap-2 flex-1 min-w-0 max-w-2xl"
                     onSubmit={handleSearch}
                 >
                     <div
                         ref={searchWrapperRef}
+                        data-tauri-drag-region="false"
                         className="relative flex-1 min-w-0"
                     >
                         <Input
                             id="search-input"
+                            ref={searchInputRef}
                             className="w-full h-9"
-                            placeholder="Número de archivo (ej: 1248871)"
+                            placeholder="Nombre o número (ej: 1248871)"
                             value={visibleInputValue}
                             onChange={(e) => {
                                 setQuery(e.target.value);
@@ -330,9 +601,9 @@ export default function App() {
                                     setHighlightedIndex(-1);
                                 }
                             }}
-                            disabled={!indexStats || searching}
+                            disabled={!canSearch || searching}
                             role="combobox"
-                            aria-label="Número de archivo"
+                            aria-label="Nombre o número de archivo"
                             aria-expanded={
                                 showSuggestions &&
                                 deferredSuggestions.length > 0
@@ -407,7 +678,7 @@ export default function App() {
                         type="submit"
                         size="sm"
                         className="h-9 shrink-0"
-                        disabled={!indexStats || searching}
+                        disabled={!canSearch || searching}
                     >
                         {searching ? (
                             <>
@@ -426,73 +697,90 @@ export default function App() {
                     </Button>
                 </form>
 
-                <div className="flex items-center gap-2 shrink-0 min-w-0">
-                    {indexing && (
-                        <span className="text-xs text-muted-foreground animate-pulse">
-                            Indexando…
-                        </span>
-                    )}
-                    {!indexing && folderName && (
+                <div className="flex items-center gap-2 shrink-0 min-w-0 ml-auto">
+                    {folderName && (
                         <>
                             <Badge
                                 variant="secondary"
-                                className="text-xs max-w-50 truncate"
-                                title={indexStats?.root_dir}
+                                className="text-xs max-w-32 lg:max-w-50 truncate"
+                                title={folders.join("\n")}
                             >
                                 <HugeiconsIcon icon={Folder02Icon} />
                                 {folderName}
                             </Badge>
                             {indexStats && indexStats.total_files > 0 && (
-                                <Badge variant="outline" className="text-xs">
+                                <Badge
+                                    variant="outline"
+                                    className="text-xs hidden lg:inline-flex"
+                                >
                                     {indexStats.total_files.toLocaleString()}{" "}
-                                    PDFs
+                                    archivos
                                 </Badge>
                             )}
                             <Button
                                 variant="ghost"
                                 size="sm"
                                 className="h-7 px-2 text-xs"
-                                onClick={handleReindex}
+                                title="Actualizar índice ahora"
+                                aria-label="Actualizar índice ahora"
+                                onClick={() => handleReindex()}
                                 disabled={indexing}
                             >
                                 <HugeiconsIcon
                                     icon={ArrowReloadHorizontalIcon}
+                                    className={indexing ? "animate-spin" : undefined}
                                 />
                             </Button>
                         </>
                     )}
-                    {!indexing && !folderName && (
+                    {!folderName && (
                         <span className="text-xs text-muted-foreground">
-                            Sin carpeta configurada
+                            Sin carpetas configuradas
                         </span>
                     )}
                 </div>
-            </div>
+
+                <WindowControls />
+            </header>
+
+            <UpdateBanner />
 
             {/* ── Action bar ── */}
             <div className="flex items-center gap-3 px-4 py-2 border-b border-border shrink-0">
-                <span className="text-sm font-medium text-muted-foreground">
+                <span className="text-sm font-medium text-muted-foreground shrink-0">
                     Mover a:
                 </span>
                 <Button
                     size="sm"
                     className="h-8"
-                    disabled={!selectedFile || moving}
+                    disabled={!isPdf || moving}
+                    title="Mover a MT (M)"
+                    aria-keyshortcuts="M"
                     onClick={() => handleMove("MT")}
                 >
                     <HugeiconsIcon icon={FolderAddIcon} />
-                    MT
+                    MT <Kbd>M</Kbd>
                 </Button>
                 <Button
                     size="sm"
                     className="h-8"
-                    disabled={!selectedFile || moving}
+                    disabled={!isPdf || moving}
+                    title="Mover a NC (N)"
+                    aria-keyshortcuts="N"
                     onClick={() => handleMove("NC")}
                 >
                     <HugeiconsIcon icon={FolderAddIcon} />
-                    NC
+                    NC <Kbd>N</Kbd>
                 </Button>
-                {selectedFile && (
+                {selectedFile && renamingFile === selectedFile && (
+                    <RenameField
+                        fileName={selectedFile.split(/[\\/]/).pop() ?? ""}
+                        busy={moving}
+                        onSubmit={handleRename}
+                        onCancel={() => setRenamingFile(null)}
+                    />
+                )}
+                {selectedFile && renamingFile !== selectedFile && (
                     <>
                         <Separator orientation="vertical" className="h-5" />
                         <span
@@ -503,11 +791,22 @@ export default function App() {
                             {selectedFile.split(/[\\/]/).pop()}
                         </span>
                         <span
-                            className="text-xs text-muted-foreground hidden md:block truncate max-w-75"
+                            className="text-xs text-muted-foreground hidden lg:block truncate max-w-75"
                             title={selectedFile}
                         >
                             — {selectedFile}
                         </span>
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-8 px-2 shrink-0"
+                            title="Renombrar (F2)"
+                            aria-keyshortcuts="F2"
+                            onClick={() => setRenamingFile(selectedFile)}
+                        >
+                            <HugeiconsIcon icon={PencilEdit02Icon} />
+                            Renombrar
+                        </Button>
                         <Button
                             variant="ghost"
                             size="sm"
@@ -521,7 +820,23 @@ export default function App() {
                         </Button>
                     </>
                 )}
+                {folders.length > 0 && (indexing || indexStatus) && (
+                    <span className={`ml-auto shrink-0 text-xs text-muted-foreground ${selectedFile ? "hidden lg:inline" : ""}`}>
+                        {indexing
+                            ? `Indexando… ${indexProgress.toLocaleString()} archivos`
+                            : indexStatus}
+                    </span>
+                )}
             </div>
+
+            {settingsOpen && (
+                <SettingsDialog
+                    settings={settings}
+                    failed={failedFolders}
+                    onSave={handleSaveSettings}
+                    onClose={() => setSettingsOpen(false)}
+                />
+            )}
 
             {/* ── Main content ── */}
             <div className="flex flex-1 min-h-0 gap-0">
@@ -555,12 +870,37 @@ export default function App() {
 
                 {/* PDF viewer */}
                 <div className="flex-1 min-w-0 p-4">
-                    <PDFViewer
-                        filePath={selectedFile}
-                        onError={(msg) =>
-                            toast.error(`Error al cargar PDF: ${msg}`)
-                        }
-                    />
+                    {!selectedFile ? (
+                        renderEmpty()
+                    ) : !isPdf ? (
+                        <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                            Vista previa solo para PDF. Usá «Mostrar» para
+                            ubicar el archivo.
+                        </div>
+                    ) : (
+                        <PDFViewer
+                            key={viewId}
+                            filePath={selectedFile}
+                            onPrev={
+                                prevFile
+                                    ? () => setSelectedFile(prevFile)
+                                    : undefined
+                            }
+                            onNext={
+                                nextFile
+                                    ? () => setSelectedFile(nextFile)
+                                    : undefined
+                            }
+                            position={
+                                navIndex >= 0
+                                    ? `PDF ${navIndex + 1} de ${navFiles.length}`
+                                    : undefined
+                            }
+                            onError={(msg) =>
+                                toast.error(`Error al cargar PDF: ${msg}`)
+                            }
+                        />
+                    )}
                 </div>
             </div>
         </div>
