@@ -36,7 +36,9 @@ interface PDFViewerProps {
 const navButtonClass =
     "absolute top-1/2 z-10 flex size-12 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/25 shadow-lg outline-none transition hover:bg-black/80 focus-visible:ring-3 focus-visible:ring-white disabled:pointer-events-none disabled:opacity-25";
 
-// Se monta uno por archivo (`key` en App): cada PDF arranca con estado limpio
+// Se monta uno por archivo (`key` en App): cada PDF arranca con estado limpio.
+// Si `filePath` cambia sin desmontar es el mismo PDF, renombrado o movido:
+// se conservan página, zoom y scroll
 export default function PDFViewer({
     filePath,
     onPrev,
@@ -48,7 +50,7 @@ export default function PDFViewer({
     const containerRef = useRef<HTMLDivElement>(null);
     // Version counter to discard stale render responses
     const renderVersionRef = useRef(0);
-    // Cache: clave "filePath:pageIndex:zoom" → imagen base64 ya renderizada
+    // Cache: clave "pageIndex:zoom" → imagen base64 ya renderizada
     const pageCacheRef = useRef<Map<string, string>>(new Map());
 
     const [pdfInfo, setPdfInfo] = useState<PdfInfo | null>(null);
@@ -63,6 +65,7 @@ export default function PDFViewer({
 
     // Load PDF info (page count) whenever the selected file changes
     useEffect(() => {
+        if (pdfInfo) return;
         let cancelled = false;
 
         invoke<PdfInfo>("get_pdf_page_count", { path: filePath })
@@ -88,9 +91,11 @@ export default function PDFViewer({
     const renderPage = useCallback(() => {
         if (!pdfInfo) return;
 
-        const cacheKey = `${filePath}:${currentPage - 1}:${deferredZoom}`;
+        const cacheKey = `${currentPage - 1}:${deferredZoom}`;
         const cached = pageCacheRef.current.get(cacheKey);
         if (cached) {
+            renderVersionRef.current += 1; // descarta renders en curso
+            setLoading(false);
             setPageImage(cached);
             return;
         }

@@ -11,7 +11,6 @@ export function Kbd({ children }: { children: ReactNode }) {
 
 interface EmptyStateProps {
     icon: IconSvgElement;
-    spin?: boolean;
     title: string;
     description: ReactNode;
     children?: ReactNode;
@@ -19,7 +18,6 @@ interface EmptyStateProps {
 
 export default function EmptyState({
     icon,
-    spin,
     title,
     description,
     children,
@@ -27,11 +25,7 @@ export default function EmptyState({
     return (
         <div className="flex h-full flex-col items-center justify-center gap-5 rounded-xl border-2 border-dashed border-border bg-card p-8 text-center">
             <div className="flex size-20 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-                <HugeiconsIcon
-                    icon={icon}
-                    size={40}
-                    className={spin ? "animate-spin" : undefined}
-                />
+                <HugeiconsIcon icon={icon} size={40} />
             </div>
             <div className="max-w-md space-y-1">
                 <h2 className="font-heading text-lg font-semibold">{title}</h2>

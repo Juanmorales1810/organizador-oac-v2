@@ -65,21 +65,21 @@ organizador-oac-v2/
 ```rust
 struct FileIndex {
     entries: HashMap<String, Vec<String>>,  // "1248871.pdf" → ["/ruta/a/archivo.pdf", ...]
-    root_dir: Option<String>,
 }
 ```
 
-Vive en un `Mutex<FileIndex>` gestionado por Tauri. Persiste durante toda la sesión (se re-indexa al iniciar, a pedido y cada tantos minutos según el intervalo elegido; carpeta e intervalo se guardan en `localStorage`).
+Vive en un `Mutex<FileIndex>` gestionado por Tauri. Persiste durante toda la sesión (se re-indexa al iniciar, a pedido y cada tantos minutos según el intervalo elegido y, opcionalmente, a una hora fija por día; carpetas, intervalo y horario se guardan en `localStorage`).
 
 ### Comandos disponibles
 
 | Comando                                    | Descripción                                                                                               |
 | ------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| `index_directory(path)`                    | Recorre el árbol con `walkdir`, indexa todos los archivos en el `HashMap`.                                  |
+| `index_directories(paths)`                 | Recorre las carpetas en paralelo e indexa todos los archivos. Si una falla, conserva lo que ya tenía.                                  |
 | `search_file(filename)`                    | Exacta por nombre (agrega `.pdf` si falta); si no hay, parcial: todos los términos, en cualquier orden (máx. 500).                              |
 | `suggest_files(prefix)`                    | Retorna hasta 20 rutas que contienen todos los términos; primero las que empiezan con el texto.                               |
 | `list_siblings(path)`                      | PDFs de la misma carpeta, ordenados por nombre (para recorrerlos con ← →).                                |
 | `move_file(source, folder_type)`           | Mueve el archivo a `<padre>/MT/` o `<padre>/NC/`, actualiza el índice. Rechaza si ya está en esa carpeta o si el destino ya existe. |
+| `rename_file(source, new_name)`            | Renombra en la misma carpeta, conservando la extensión. Rechaza nombres inválidos o ya usados.            |
 | `get_pdf_page_count(path)`                 | Abre el PDF con PDFium y devuelve el número de páginas.                                                   |
 | `render_pdf_page(path, page_index, scale)` | Renderiza una página a PNG y la devuelve como string Base64.                                              |
 
@@ -101,7 +101,7 @@ Encapsula toda la integración con PDFium:
 
 Contiene todo el estado de la aplicación y la UI principal:
 
-- **Atajos**: `M` / `N` mueven a MT / NC, `←` / `→` cambian de PDF (resultados o carpeta actual), `Ctrl+F` enfoca el buscador. No actúan mientras se escribe.
+- **Atajos**: `M` / `N` mueven a MT / NC, `F2` renombra, `←` / `→` cambian de PDF (resultados o carpeta actual), `Ctrl+F` enfoca el buscador. No actúan mientras se escribe.
 - **Buscador con autocompletado**: campo `role="combobox"` con debounce de 350 ms. Las sugerencias son un `role="listbox"` absolutamente posicionado. La navegación por teclado (↑↓, Tab, Enter, Escape) se gestiona en el `onKeyDown` del input — el foco **nunca sale del campo**. El valor visible del input se deriva de `highlightedIndex` + `deferredSuggestions` sin estado adicional.
 - **`suppressNextSuggestionsRef`**: ref booleano que evita que el debounce re-muestre el dropdown después de seleccionar una sugerencia o ejecutar una búsqueda.
 - **Barra de acciones**: botones MT/NC para mover el archivo, nombre del archivo actual y botón "Mostrar en carpeta" (`revealItemInDir` del plugin `opener`).

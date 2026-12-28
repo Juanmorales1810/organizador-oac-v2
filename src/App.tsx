@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useDeferredValue, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
@@ -11,6 +11,9 @@ import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import PDFViewer from "@/components/PDFViewer";
 import EmptyState, { Kbd } from "@/components/EmptyState";
+import RenameField from "@/components/RenameField";
+import SettingsDialog, { type Settings } from "@/components/SettingsDialog";
+import { nextRun } from "@/lib/schedule";
 import WindowControls from "@/components/WindowControls";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
@@ -22,42 +25,61 @@ import {
     FolderAddIcon,
     FolderOpenIcon,
     FolderSearchIcon,
+    PencilEdit02Icon,
     Loading03Icon,
     Search01Icon,
 } from "@hugeicons/core-free-icons";
 
 interface IndexStats {
     total_files: number;
-    root_dir: string;
+    failed: string[];
 }
 
-const ROOT_KEY = "carpeta-indexada";
+const FOLDERS_KEY = "carpetas-indexadas";
 const INTERVAL_KEY = "intervalo-minutos";
-const INTERVALS = [1, 5, 15, 30, 60];
+const DAILY_KEY = "horario-diario";
+
+function loadSettings(): Settings {
+    const saved = localStorage.getItem(FOLDERS_KEY);
+    // Hasta la 0.2.0 se guardaba una sola carpeta
+    const single = localStorage.getItem("carpeta-indexada");
+    return {
+        folders: saved ? JSON.parse(saved) : single ? [single] : [],
+        intervalMinutes: Number(localStorage.getItem(INTERVAL_KEY) ?? 5),
+        dailyTime: localStorage.getItem(DAILY_KEY) ?? "",
+    };
+}
 
 export default function App() {
-    // Carpeta configurada: se recuerda aunque falle el indexado (ej: red caída)
-    const [rootDir, setRootDir] = useState(() =>
-        localStorage.getItem(ROOT_KEY),
-    );
-    // 0 = solo manual
-    const [intervalMinutes, setIntervalMinutes] = useState(() =>
-        Number(localStorage.getItem(INTERVAL_KEY) ?? 5),
-    );
+    const [settings, setSettings] = useState(loadSettings);
+    const { folders, intervalMinutes, dailyTime } = settings;
+    const [settingsOpen, setSettingsOpen] = useState(false);
+    const [failedFolders, setFailedFolders] = useState<string[]>([]);
     const [indexStatus, setIndexStatus] = useState("");
+    // Archivos recorridos por el indexado en curso
+    const [indexProgress, setIndexProgress] = useState(0);
     const indexingRef = useRef(false);
     const indexRunRef = useRef(0);
     const [indexStats, setIndexStats] = useState<IndexStats | null>(null);
     const [indexing, setIndexing] = useState(false);
     const [query, setQuery] = useState("");
     const [results, setResults] = useState<string[]>([]);
-    const [selectedFile, setSelectedFile] = useState<string | null>(null);
+    const [selectedFile, setSelectedPath] = useState<string | null>(null);
+    // Identifica cada apertura del visor. Mover o renombrar solo cambia la ruta
+    // (setSelectedPath), así el visor no se recarga
+    const [viewId, setViewId] = useState(0);
+    const setSelectedFile = (path: string | null) => {
+        setSelectedPath(path);
+        setViewId((id) => id + 1);
+    };
     // Archivo elegido sin lista de resultados: ← → recorren su carpeta
     const [navAnchor, setNavAnchor] = useState<string | null>(null);
     const [siblings, setSiblings] = useState<string[]>([]);
     const searchInputRef = useRef<HTMLInputElement>(null);
     const [searching, setSearching] = useState(false);
     const [moving, setMoving] = useState(false);
+    // Archivo cuyo nombre se está editando; al cambiar de archivo se descarta
+    const [renamingFile, setRenamingFile] = useState<string | null>(null);
     const [suggestions, setSuggestions] = useState<string[]>([]);
     const [showSuggestions, setShowSuggestions] = useState(false);
     const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -71,14 +93,15 @@ export default function App() {
     // rerender-use-deferred-value: defer rendering the suggestion list to keep input responsive
     const deferredSuggestions = useDeferredValue(suggestions);
 
-    // Solo la carpeta: una actualización automática no debe reabrir las sugerencias
-    const indexedDir = indexStats?.root_dir;
+    // Se puede buscar mientras indexa: el backend publica resultados parciales.
+    // Solo depende de que haya carpetas: una actualización automática no debe reabrir las sugerencias
+    const canSearch = folders.length > 0;
 
     // Debounce: search as the user types and populate the suggestion dropdown
     useEffect(() => {
         const q = query.trim();
         if (debounceRef.current) clearTimeout(debounceRef.current);
-        if (!q || !indexedDir) {
+        if (!q || !canSearch) {
             setSuggestions([]);
             setShowSuggestions(false);
             return;
@@ -104,7 +127,7 @@ export default function App() {
         return () => {
             if (debounceRef.current) clearTimeout(debounceRef.current);
         };
-    }, [query, indexedDir]);
+    }, [query, canSearch]);
 
     // Hide suggestions when clicking outside the search wrapper
     useEffect(() => {
@@ -133,74 +156,107 @@ export default function App() {
     }, [highlightedIndex]);
 
     // silent: actualización automática, sin avisos ni bloquear la interfaz
-    const indexFolder = useCallback(async (path: string, silent = false) => {
-        if (silent && indexingRef.current) return null;
-        const run = ++indexRunRef.current;
-        indexingRef.current = true;
-        if (!silent) setIndexing(true);
-        try {
-            const stats = await invoke<IndexStats>("index_directory", { path });
-            if (run !== indexRunRef.current) return null;
-            setIndexStats(stats);
-            setIndexStatus(
-                `Actualizado ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
-            );
-            return stats;
-        } catch (err) {
-            if (run !== indexRunRef.current) return null;
-            setIndexStatus("No se pudo actualizar");
-            if (!silent) toast.error(`Error al indexar: ${String(err)}`);
-            return null;
-        } finally {
-            if (run === indexRunRef.current) {
-                indexingRef.current = false;
-                setIndexing(false);
+    const indexFolders = useCallback(
+        async (paths: string[], silent = false) => {
+            if (silent && indexingRef.current) return null;
+            const run = ++indexRunRef.current;
+            indexingRef.current = true;
+            if (!silent) {
+                setIndexing(true);
+                setIndexProgress(0);
             }
-        }
+            try {
+                const stats = await invoke<IndexStats>("index_directories", {
+                    paths,
+                });
+                if (run !== indexRunRef.current) return null;
+                const { failed, total_files } = stats;
+                // Sin carpetas, o ninguna se pudo leer: no hay dónde buscar
+                const usable = total_files > 0 || failed.length < paths.length;
+                setIndexStats(usable ? stats : null);
+                setFailedFolders(failed);
+                setIndexStatus(
+                    failed.length
+                        ? `Sin acceso a ${failed.length} de ${paths.length}`
+                        : `Actualizado ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`,
+                );
+                if (failed.length && !silent)
+                    toast.warning(`No se pudo leer: ${failed.join(", ")}`);
+                return usable ? stats : null;
+            } catch (err) {
+                if (run !== indexRunRef.current) return null;
+                setIndexStatus("No se pudo actualizar");
+                if (!silent) toast.error(`Error al indexar: ${String(err)}`);
+                return null;
+            } finally {
+                if (run === indexRunRef.current) {
+                    indexingRef.current = false;
+                    setIndexing(false);
+                }
+            }
+        },
+        [],
+    );
+
+    useEffect(() => {
+        const unlisten = listen<number>("index-progress", (e) =>
+            setIndexProgress(e.payload),
+        );
+        return () => void unlisten.then((stop) => stop());
     }, []);
 
-    // Al iniciar, volver a indexar la última carpeta configurada
+    // Al iniciar, volver a indexar las carpetas guardadas
     useEffect(() => {
-        const saved = localStorage.getItem(ROOT_KEY);
-        if (saved) void indexFolder(saved);
-    }, [indexFolder]);
+        const saved = loadSettings().folders;
+        if (saved.length) void indexFolders(saved);
+    }, [indexFolders]);
 
     // Actualización automática del índice
     useEffect(() => {
-        if (!rootDir || !intervalMinutes) return;
+        if (!folders.length || !intervalMinutes) return;
         const id = setInterval(
-            () => void indexFolder(rootDir, true),
+            () => void indexFolders(folders, true),
             intervalMinutes * 60_000,
         );
         return () => clearInterval(id);
-    }, [rootDir, intervalMinutes, indexFolder]);
+    }, [folders, intervalMinutes, indexFolders]);
 
-    const handleConfigure = async () => {
-        const folder = await open({
-            directory: true,
-            multiple: false,
-            title: "Seleccionar carpeta de búsqueda",
-        });
-        if (!folder) return;
-        setResults([]);
-        setSelectedFile(null);
-        setNavAnchor(null);
-        const stats = await indexFolder(folder);
-        if (!stats) return;
-        localStorage.setItem(ROOT_KEY, folder);
-        setRootDir(folder);
-        toast.success(
-            `Indexación completa: ${stats.total_files.toLocaleString()} archivos encontrados`,
-        );
-    };
+    // Horario diario. Se compara contra el reloj en vez de usar un solo
+    // setTimeout: si la PC estaba suspendida a esa hora, indexa al despertar
+    useEffect(() => {
+        if (!folders.length || !dailyTime) return;
+        let next = nextRun(dailyTime, new Date());
+        const id = setInterval(() => {
+            const now = new Date();
+            if (now < next) return;
+            next = nextRun(dailyTime, now);
+            void indexFolders(folders, true);
+        }, 30_000);
+        return () => clearInterval(id);
+    }, [folders, dailyTime, indexFolders]);
 
-    const handleReindex = async () => {
-        if (!rootDir) return;
-        const stats = await indexFolder(rootDir);
+    const handleReindex = async (paths = folders) => {
+        const stats = await indexFolders(paths);
         if (stats)
             toast.success(
-                `Re-indexado: ${stats.total_files.toLocaleString()} archivos`,
+                `Índice actualizado: ${stats.total_files.toLocaleString()} archivos`,
             );
+    };
+
+    const handleSaveSettings = (next: Settings) => {
+        localStorage.setItem(FOLDERS_KEY, JSON.stringify(next.folders));
+        localStorage.setItem(INTERVAL_KEY, String(next.intervalMinutes));
+        localStorage.setItem(DAILY_KEY, next.dailyTime);
+        setSettings(next);
+        setSettingsOpen(false);
+        if (next.folders.join("|") === folders.join("|")) return;
+        // Agregar carpetas no interrumpe lo que se está viendo; quitarlas sí
+        if (folders.some((f) => !next.folders.includes(f))) {
+            setResults([]);
+            setSelectedFile(null);
+            setNavAnchor(null);
+        }
+        void handleReindex(next.folders);
     };
 
     useEffect(() => {
@@ -244,7 +300,7 @@ export default function App() {
             toast.warning("Ingresa un nombre o número de archivo");
             return;
         }
-        if (!indexStats) {
+        if (!canSearch) {
             toast.warning("Configura una carpeta primero");
             return;
         }
@@ -258,7 +314,11 @@ export default function App() {
                 filename: q,
             });
             if (found.length === 0) {
-                toast.info(`No se encontró "${q}"`);
+                toast.info(
+                    indexing
+                        ? `"${q}" todavía no aparece: la indexación sigue en curso`
+                        : `No se encontró "${q}"`,
+                );
             } else if (found.length === 1) {
                 selectSingle(found[0]);
             } else {
@@ -274,6 +334,35 @@ export default function App() {
         }
     };
 
+    // Mantener el lugar en la lista (→ sigue con el próximo PDF) y la vista abierta
+    const relocateFile = (source: string, dest: string) => {
+        const relocate = (list: string[]) =>
+            list.map((p) => (p === source ? dest : p));
+        setResults(relocate);
+        setSiblings(relocate);
+        setSelectedPath((current) => (current === source ? dest : current));
+    };
+
+    const handleRename = async (newName: string) => {
+        if (!selectedFile || moving) return;
+        const source = selectedFile;
+        setMoving(true);
+        try {
+            const dest = await invoke<string>("rename_file", {
+                source,
+                newName,
+            });
+            setRenamingFile(null);
+            if (dest === source) return;
+            toast.success(`Renombrado a ${dest.split(/[\\/]/).pop()}`);
+            relocateFile(source, dest);
+        } catch (err) {
+            toast.error(String(err));
+        } finally {
+            setMoving(false);
+        }
+    };
+
     const handleMove = async (folderType: "MT" | "NC") => {
         if (!selectedFile || !isPdf || moving) return;
         const source = selectedFile;
@@ -284,12 +373,7 @@ export default function App() {
                 folderType,
             });
             toast.success(`Archivo movido a ${folderType}`);
-            // Mantener el lugar en la lista: → sigue con el próximo PDF
-            const relocate = (list: string[]) =>
-                list.map((p) => (p === source ? dest : p));
-            setResults(relocate);
-            setSiblings(relocate);
-            setSelectedFile((current) => (current === source ? dest : current));
+            relocateFile(source, dest);
         } catch (err) {
             toast.error(String(err));
         } finally {
@@ -298,9 +382,10 @@ export default function App() {
     };
 
     // || : la raíz de una unidad ("D:\\") termina en separador
-    const folderName = rootDir
-        ? rootDir.split(/[\\/]/).pop() || rootDir
-        : null;
+    const folderName =
+        folders.length > 1
+            ? `${folders.length} carpetas`
+            : folders[0]?.split(/[\\/]/).pop() || folders[0];
     const isPdf = !!selectedFile && /\.pdf$/i.test(selectedFile);
 
     // ← → recorren los resultados o, si hay uno solo, los PDFs de su carpeta
@@ -314,6 +399,7 @@ export default function App() {
     // Atajos. Sin dependencias: siempre usa el estado del último render
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
+            if (document.querySelector("dialog[open]")) return;
             const key = e.key.toLowerCase();
             if (e.ctrlKey && !e.altKey && !e.shiftKey && key === "f") {
                 e.preventDefault();
@@ -323,10 +409,12 @@ export default function App() {
             }
             if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
             // No interferir al escribir en el buscador o elegir el intervalo
-            if ((e.target as HTMLElement).closest("input, select, textarea"))
+            if ((e.target as HTMLElement).closest("input, select, textarea, dialog"))
                 return;
             if (key === "m") void handleMove("MT");
             else if (key === "n") void handleMove("NC");
+            else if (key === "f2" && selectedFile)
+                setRenamingFile(selectedFile);
             else if (key === "arrowleft" && prevFile) setSelectedFile(prevFile);
             else if (key === "arrowright" && nextFile)
                 setSelectedFile(nextFile);
@@ -348,40 +436,31 @@ export default function App() {
             : query;
 
     const renderEmpty = () => {
-        if (indexing)
-            return (
-                <EmptyState
-                    icon={Loading03Icon}
-                    spin
-                    title="Indexando la carpeta…"
-                    description="Si es grande o está en la red, puede tardar unos minutos."
-                />
-            );
-        if (!rootDir)
+        if (!folders.length)
             return (
                 <EmptyState
                     icon={FolderSearchIcon}
-                    title="Elegí una carpeta para empezar"
-                    description="Se indexa completa, con sus subcarpetas, y queda guardada para la próxima vez."
+                    title="Elegí tus carpetas para empezar"
+                    description="Se indexan completas, con sus subcarpetas, y quedan guardadas para la próxima vez."
                 >
-                    <Button onClick={handleConfigure}>
+                    <Button onClick={() => setSettingsOpen(true)}>
                         <HugeiconsIcon icon={FolderOpenIcon} />
-                        Elegir carpeta
+                        Elegir carpetas
                     </Button>
                 </EmptyState>
             );
-        if (!indexStats)
+        if (!indexStats && !indexing)
             return (
                 <EmptyState
                     icon={FolderSearchIcon}
-                    title="No se pudo leer la carpeta"
+                    title="No se pudieron leer las carpetas"
                     description={
                         <span className="break-all">
-                            Revisá que esté disponible: {rootDir}
+                            Revisá que estén disponibles: {folders.join(", ")}
                         </span>
                     }
                 >
-                    <Button onClick={handleReindex}>
+                    <Button onClick={() => handleReindex()}>
                         <HugeiconsIcon icon={ArrowReloadHorizontalIcon} />
                         Reintentar
                     </Button>
@@ -398,7 +477,9 @@ export default function App() {
                 description={
                     results.length > 1
                         ? "O presioná → para abrir el primer PDF."
-                        : `${indexStats.total_files.toLocaleString()} archivos listos en «${folderName}». Escribí parte del nombre o el número.`
+                        : indexStats
+                          ? `${indexStats.total_files.toLocaleString()} archivos listos en «${folderName}». Escribí parte del nombre o el número.`
+                          : "Ya podés buscar: los archivos van apareciendo mientras se indexan."
                 }
             >
                 <ul className="flex flex-wrap justify-center gap-x-5 gap-y-2 text-xs text-foreground/65">
@@ -415,6 +496,9 @@ export default function App() {
                     </li>
                     <li className="flex items-center gap-1.5">
                         <Kbd>N</Kbd> Mover a NC
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                        <Kbd>F2</Kbd> Renombrar
                     </li>
                 </ul>
             </EmptyState>
@@ -440,8 +524,7 @@ export default function App() {
                 <Button
                     variant="outline"
                     size="sm"
-                    onClick={handleConfigure}
-                    disabled={indexing}
+                    onClick={() => setSettingsOpen(true)}
                     className="shrink-0"
                 >
                     <HugeiconsIcon icon={CogIcon} />
@@ -517,7 +600,7 @@ export default function App() {
                                     setHighlightedIndex(-1);
                                 }
                             }}
-                            disabled={!indexStats || searching}
+                            disabled={!canSearch || searching}
                             role="combobox"
                             aria-label="Nombre o número de archivo"
                             aria-expanded={
@@ -594,7 +677,7 @@ export default function App() {
                         type="submit"
                         size="sm"
                         className="h-9 shrink-0"
-                        disabled={!indexStats || searching}
+                        disabled={!canSearch || searching}
                     >
                         {searching ? (
                             <>
@@ -614,17 +697,12 @@ export default function App() {
                 </form>
 
                 <div className="flex items-center gap-2 shrink-0 min-w-0 ml-auto">
-                    {indexing && (
-                        <span className="text-xs text-muted-foreground animate-pulse">
-                            Indexando…
-                        </span>
-                    )}
-                    {!indexing && folderName && (
+                    {folderName && (
                         <>
                             <Badge
                                 variant="secondary"
                                 className="text-xs max-w-32 lg:max-w-50 truncate"
-                                title={rootDir ?? undefined}
+                                title={folders.join("\n")}
                             >
                                 <HugeiconsIcon icon={Folder02Icon} />
                                 {folderName}
@@ -644,18 +722,19 @@ export default function App() {
                                 className="h-7 px-2 text-xs"
                                 title="Actualizar índice ahora"
                                 aria-label="Actualizar índice ahora"
-                                onClick={handleReindex}
+                                onClick={() => handleReindex()}
                                 disabled={indexing}
                             >
                                 <HugeiconsIcon
                                     icon={ArrowReloadHorizontalIcon}
+                                    className={indexing ? "animate-spin" : undefined}
                                 />
                             </Button>
                         </>
                     )}
-                    {!indexing && !folderName && (
+                    {!folderName && (
                         <span className="text-xs text-muted-foreground">
-                            Sin carpeta configurada
+                            Sin carpetas configuradas
                         </span>
                     )}
                 </div>
@@ -690,7 +769,15 @@ export default function App() {
                     <HugeiconsIcon icon={FolderAddIcon} />
                     NC <Kbd>N</Kbd>
                 </Button>
-                {selectedFile && (
+                {selectedFile && renamingFile === selectedFile && (
+                    <RenameField
+                        fileName={selectedFile.split(/[\\/]/).pop() ?? ""}
+                        busy={moving}
+                        onSubmit={handleRename}
+                        onCancel={() => setRenamingFile(null)}
+                    />
+                )}
+                {selectedFile && renamingFile !== selectedFile && (
                     <>
                         <Separator orientation="vertical" className="h-5" />
                         <span
@@ -710,6 +797,17 @@ export default function App() {
                             variant="ghost"
                             size="sm"
                             className="h-8 px-2 shrink-0"
+                            title="Renombrar (F2)"
+                            aria-keyshortcuts="F2"
+                            onClick={() => setRenamingFile(selectedFile)}
+                        >
+                            <HugeiconsIcon icon={PencilEdit02Icon} />
+                            Renombrar
+                        </Button>
+                        <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-8 px-2 shrink-0"
                             title="Mostrar en carpeta"
                             aria-label="Mostrar archivo en el explorador de archivos"
                             onClick={() => revealItemInDir(selectedFile)}
@@ -719,28 +817,23 @@ export default function App() {
                         </Button>
                     </>
                 )}
-                <label className="ml-auto flex items-center gap-2 shrink-0 text-xs text-muted-foreground">
-                    {rootDir && indexStatus && (
-                        <span className="hidden lg:inline">{indexStatus} ·</span>
-                    )}
-                    Actualizar cada
-                    <select
-                        className="h-8 rounded-md border border-border bg-background px-2 text-foreground"
-                        value={intervalMinutes}
-                        onChange={(e) => {
-                            localStorage.setItem(INTERVAL_KEY, e.target.value);
-                            setIntervalMinutes(Number(e.target.value));
-                        }}
-                    >
-                        {INTERVALS.map((m) => (
-                            <option key={m} value={m}>
-                                {m === 60 ? "1 hora" : `${m} min`}
-                            </option>
-                        ))}
-                        <option value={0}>Solo manual</option>
-                    </select>
-                </label>
+                {folders.length > 0 && (indexing || indexStatus) && (
+                    <span className={`ml-auto shrink-0 text-xs text-muted-foreground ${selectedFile ? "hidden lg:inline" : ""}`}>
+                        {indexing
+                            ? `Indexando… ${indexProgress.toLocaleString()} archivos`
+                            : indexStatus}
+                    </span>
+                )}
             </div>
+
+            {settingsOpen && (
+                <SettingsDialog
+                    settings={settings}
+                    failed={failedFolders}
+                    onSave={handleSaveSettings}
+                    onClose={() => setSettingsOpen(false)}
+                />
+            )}
 
             {/* ── Main content ── */}
             <div className="flex flex-1 min-h-0 gap-0">
@@ -783,7 +876,7 @@ export default function App() {
                         </div>
                     ) : (
                         <PDFViewer
-                            key={selectedFile}
+                            key={viewId}
                             filePath={selectedFile}
                             onPrev={
                                 prevFile

@@ -41,6 +41,7 @@
             "nsis": {
                 "languages": ["Spanish"],
                 "installerIcon": "icons/icon.ico",
+                "installerHooks": "installer/hooks.nsh",
                 "headerImage": "installer/nsis-header.bmp",
                 "sidebarImage": "installer/nsis-sidebar.bmp"
             },

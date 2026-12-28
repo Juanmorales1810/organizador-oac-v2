@@ -43,8 +43,8 @@ App.tsx
 
 All commands and state live in this one file:
 
-- `FileIndex` (`HashMap<lowercase filename, Vec<absolute path>>` + `root_dir`) is held in a Tauri-managed `Mutex`. It covers every file type, is rebuilt by `index_directory` (at startup, manually and on the interval chosen in the UI) and updated in place by `move_file`. The folder and interval are persisted by the frontend in `localStorage`.
-- Tauri commands exposed to the frontend: `index_directory`, `search_file`, `suggest_files`, `list_siblings`, `move_file`, `get_pdf_page_count`, `render_pdf_page`.
+- `FileIndex` (`HashMap<lowercase filename, Vec<absolute path>>`) is held in a Tauri-managed `Mutex`. It covers every file type, merges several root folders, is rebuilt by `index_directories` (at startup, manually, on the interval and at the optional daily time chosen in the UI; an unreadable root keeps its previous entries; batches are merged into the live index while scanning, so search works before it finishes, and a new request cancels the running one) and updated in place by `move_file`. Folders and interval are edited in `SettingsDialog.tsx` and persisted by the frontend in `localStorage`.
+- Tauri commands exposed to the frontend: `index_directories`, `search_file`, `suggest_files`, `list_siblings`, `move_file`, `rename_file`, `get_pdf_page_count`, `render_pdf_page`.
 - `move_file` moves a PDF into a `MT/` or `NC/` subfolder of its current directory and rejects the move if the file is already there.
 - `mod pdf_renderer` encapsulates all PDFium interop: locating `pdfium.dll` relative to the executable, converting PDF points to pixels at 96 DPI × `scale`, and returning base64 PNG.
 
@@ -54,7 +54,8 @@ All commands and state live in this one file:
   - The search combobox (`role="combobox"` + `role="listbox"`) derives its visible input value from `highlightedIndex` + `deferredSuggestions` rather than storing it separately, and keeps focus in the input for all keyboard nav (↑↓, Tab/Shift+Tab, Enter, Escape).
   - `suppressNextSuggestionsRef` prevents the debounced suggestion fetch from reopening the dropdown right after a selection/search.
 - `components/PDFViewer.tsx` is a self-contained viewer taking `filePath` as a prop:
-  - `pageCacheRef` (`Map<"path:page:zoom", base64 png>`) avoids re-invoking Rust for already-rendered pages.
+  - `pageCacheRef` (`Map<"page:zoom", base64 png>`) avoids re-invoking Rust for already-rendered pages.
+  - It is mounted once per opened file; `App` keeps the same `key` when that file is moved or renamed so page, zoom and scroll survive.
   - `useDeferredValue(zoom)` defers PDFium re-render until zoom settles.
   - `renderVersionRef` discards stale render responses when the user navigates quickly.
 - `components/ui/` is shadcn/ui (`radix-luma` style, `hugeicons` icon library, mist base color — see `components.json`). Path alias `@/*` → `src/*`.
