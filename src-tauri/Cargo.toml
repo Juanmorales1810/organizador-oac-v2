@@ -1,8 +1,10 @@
 [package]
 name = "organizador-oac-v2"
 version = "0.3.1"
-description = "A Tauri App"
-authors = ["you"]
+description = "Buscar, visualizar y organizar archivos PDF"
+authors = ["Juan Domingo Exequiel Morales"]
+license = "MIT"
+repository = "https://github.com/Juanmorales1810/organizador-oac-v2"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
