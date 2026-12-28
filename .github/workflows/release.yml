@@ -56,4 +56,4 @@ jobs:
           releaseName: Organizador OAC ${{ github.ref_name }}
           generateReleaseNotes: true
           updaterJsonPreferNsis: true
-          args: --bundles nsis --config src-tauri/tauri.release.json
+          args: --bundles nsis,msi --config src-tauri/tauri.release.json
